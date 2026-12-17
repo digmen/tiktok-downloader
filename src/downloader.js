@@ -3,9 +3,10 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config } from './config.js';
-import { mapYtDlpError, UserFacingError } from './errors.js';
+import { UserFacingError } from './errors.js';
+import { definiteReason, finalReason, inspectLink } from './inspect.js';
 import { cutText, downloadUrlToFile, FileTooLargeError, resolveTikwm } from './tikwm.js';
-import { downloadViaSsstik, SourceUnavailableError } from './ssstik.js';
+import { downloadViaSsstik } from './ssstik.js';
 
 // Промис-обёртка над execFile. Никогда не используем shell — только массив
 // аргументов, что исключает инъекцию команд через содержимое URL.
@@ -88,36 +89,52 @@ export async function downloadTikTok(url) {
     console.warn('[downloader] tikwm не сработал, откат на yt-dlp:', tikwmErr.message);
     await clearDir(jobDir); // убираем частично скачанное перед второй попыткой
     try {
-      return await downloadViaYtDlp(url, jobDir);
-    } catch (ytErr) {
-      // Размер от смены источника не изменится, а слайдшоу ssstik-путь не умеет.
-      if (!ytErr.tooLarge && !isPhotoPost(url)) {
-        console.warn('[downloader] yt-dlp не сработал, пробую ssstik:', url);
-        await clearDir(jobDir);
-        try {
-          const filePath = await downloadViaSsstik(url, path.join(jobDir, 'media.mp4'), maxBytes());
-          return await describeVideo(filePath, jobDir, undefined, 'ssstik');
-        } catch (ssErr) {
-          console.error('[downloader] ssstik не сработал:', ssErr.message);
-          await cleanupJob(jobDir);
-          if (ssErr instanceof FileTooLargeError) throw tooLargeError();
-          if (ssErr instanceof SourceUnavailableError) {
-            throw new UserFacingError('❌ Видео недоступно: удалено, приватное или закрыто для региона сервера.');
-          }
-          throw ytErr;
-        }
-      }
+      return await downloadViaFallbacks(url, jobDir);
+    } catch (err) {
       await cleanupJob(jobDir);
-      throw ytErr; // уже UserFacingError из yt-dlp-пути
+      throw err;
     }
   }
+}
+
+// tikwm не справился: узнаём у самого TikTok, что со ссылкой, и пробуем yt-dlp и ssstik.
+async function downloadViaFallbacks(sourceUrl, jobDir) {
+  const info = await inspectLink(sourceUrl);
+  const reason = definiteReason(info);
+  if (reason) {
+    console.warn('[downloader] причина от TikTok:', info.kind, JSON.stringify(info.status));
+    throw new UserFacingError(reason);
+  }
+  // Короткая ссылка уже развёрнута: по ней видно, что это /photo/, который yt-dlp сам не понимает.
+  const url = info.kind === 'post' ? info.url : sourceUrl;
+  let ytErr;
+  try {
+    return await downloadViaYtDlp(url, jobDir);
+  } catch (e) {
+    ytErr = e;
+  }
+  if (ytErr.final) throw ytErr;
+
+  if (!isPhotoPost(url)) { // слайдшоу ssstik-путь не умеет
+    console.warn('[downloader] yt-dlp не сработал, пробую ssstik:', url);
+    await clearDir(jobDir);
+    try {
+      const filePath = await downloadViaSsstik(url, path.join(jobDir, 'media.mp4'), maxBytes());
+      return await describeVideo(filePath, jobDir, undefined, 'ssstik');
+    } catch (ssErr) {
+      console.error('[downloader] ssstik не сработал:', ssErr.message);
+      if (ssErr instanceof FileTooLargeError) throw tooLargeError();
+    }
+  }
+  const { text, alert } = finalReason(info, ytErr.message);
+  throw new UserFacingError(text, { alertAdmin: alert });
 }
 
 const maxBytes = () => config.maxFilesizeMb * 1024 * 1024;
 
 function tooLargeError() {
   const err = new UserFacingError(`📦 Видео больше ${config.maxFilesizeMb} МБ — такое бот не может отправить в Telegram.`);
-  err.tooLarge = true;
+  err.final = true; // другой источник размер не изменит
   return err;
 }
 
@@ -221,16 +238,14 @@ async function downloadViaYtDlp(url, jobDir) {
 
   if (error) {
     if (error.killed || error.signal === 'SIGTERM') {
-      throw new UserFacingError('⏱️ Скачивание заняло слишком много времени и было прервано.');
+      throw new Error('yt-dlp: превышено время скачивания');
     }
     if (error.code === 'ENOENT') {
       console.error('[downloader] yt-dlp не найден по пути:', config.ytdlpPath);
-      throw new UserFacingError('🔧 Технические неполадки на сервере. Попробуйте позже.', {
-        alertAdmin: true,
-      });
+      throw new Error('yt-dlp не найден');
     }
     console.error('[downloader] yt-dlp stderr:', stderr.slice(0, 2000));
-    throw mapYtDlpError(stderr);
+    throw new Error(stderr);
   }
 
   const title = await readTitleFromInfoJson(jobDir);
@@ -239,7 +254,7 @@ async function downloadViaYtDlp(url, jobDir) {
     const audioPath = await findFile(jobDir, /\.(mp3|m4a|aac|opus|ogg|wav)$/i);
     if (!audioPath) {
       console.error('[downloader] Звук фото-поста не найден. stderr:', stderr.slice(0, 1000));
-      throw mapYtDlpError(stderr || 'no audio formats');
+      throw new Error(stderr || 'no audio formats');
     }
     const cover = await findFile(jobDir, /\.(jpg|jpeg|png|webp)$/i);
     return { type: 'photo', images: cover ? [cover] : [], audioPath, jobDir, title, source: 'yt-dlp' };
@@ -252,7 +267,7 @@ async function downloadViaYtDlp(url, jobDir) {
   }
   if (!filePath) {
     console.error('[downloader] Файл не найден после загрузки. stderr:', stderr.slice(0, 1000));
-    throw mapYtDlpError(stderr || 'no video formats');
+    throw new Error(stderr || 'no video formats');
   }
 
   const meta = await probeVideo(filePath);

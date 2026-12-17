@@ -187,7 +187,7 @@ const JOB_TIMEOUT_MS = (config.downloadTimeoutSec + (config.telegramApiRoot ? 24
 
 class JobTimeoutError extends UserFacingError {
   constructor() {
-    super('⏱️ Не получилось отправить видео за отведённое время. Попробуйте ещё раз.');
+    super('⏱️ Видео не успело скачаться и отправиться за отведённое время. Попробуй ещё раз.');
     this.name = 'JobTimeoutError';
   }
 }
@@ -225,7 +225,7 @@ async function handleLink(ctx) {
   // Проверка свободного места на диске.
   if (!(await hasEnoughDisk())) {
     await alertAdmin('Мало места на диске — загрузки приостановлены.');
-    return ctx.reply('🚦 Сервер сейчас перегружен. Попробуйте немного позже.');
+    return ctx.reply('💾 На сервере бота закончилось место, загрузки на паузе. Автор уже знает, попробуй позже.');
   }
 
   // Rate-limit на пользователя.
@@ -269,7 +269,14 @@ async function handleLink(ctx) {
       await editStatus(ctx, statusMsg, err.userMessage);
     } else {
       console.error('[bot] Непредвиденная ошибка:', err);
-      await editStatus(ctx, statusMsg, '😕 Что-то пошло не так. Попробуйте ещё раз позже.');
+      await alertAdmin(`${job ? 'Telegram не принял файл' : 'Сбой бота'}: ${err.message}\n${parsed.url}`);
+      await editStatus(
+        ctx,
+        statusMsg,
+        job
+          ? '📤 Видео скачано, но Telegram не принял файл. Автор уже знает, попробуй ещё раз позже.'
+          : '🔧 Сбой в самом боте, с видео всё в порядке. Автор уже знает, попробуй позже.',
+      );
     }
   } finally {
     // После таймаута повисшая загрузка может ещё держать папку — её уберёт

@@ -95,7 +95,8 @@ flowchart LR
 | `src/config.js` | чтение `.env`, значения по умолчанию |
 | `src/urls.js` | валидация и извлечение TikTok-ссылок (whitelist доменов) |
 | `src/downloader.js` | вызов yt-dlp через `execFile` (без shell), ffmpeg/ffprobe, очистка tmp |
-| `src/errors.js` | перевод ошибок yt-dlp в понятные пользователю сообщения |
+| `src/errors.js` | ошибка с готовым текстом для пользователя |
+| `src/inspect.js` | настоящая причина отказа со страницы TikTok: удалено, скрыто автором, не та ссылка |
 | `src/limits.js` | rate-limit на пользователя (in-memory, скользящее окно) |
 | `src/tikwm.js` | основной источник: tikwm.com (все картинки слайдшоу, видео без водяного знака) |
 | `src/ssstik.js` | третий источник: ролики, у которых веб-версия TikTok не отдаёт файл |

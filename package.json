@@ -24,7 +24,7 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "test": "node --test src/"
+    "test": "node --test"
   },
   "dependencies": {
     "@grammyjs/auto-retry": "^2.0.2",

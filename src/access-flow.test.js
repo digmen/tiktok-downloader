@@ -16,7 +16,6 @@ const { bot } = await import('./bot.js');
 const access = await import('./access.js');
 const { cutText, downloadUrlToFile, FileTooLargeError } = await import('./tikwm.js');
 const { parseSsstikVideoUrl } = await import('./ssstik.js');
-const { mapYtDlpError } = await import('./errors.js');
 
 bot.botInfo = { id: 1, is_bot: true, first_name: 't', username: 'test_bot' };
 let sent = [];
@@ -88,12 +87,6 @@ test('отозванного подписка не возвращает, «Ра�
   assert.equal(access.isAllowed(4), false);
   access.approve(4);
   assert.equal(access.isAllowed(4), true);
-});
-
-test('ошибка «нет форматов» больше не называется временным ограничением', () => {
-  assert.doesNotMatch(mapYtDlpError('ERROR: No video formats found!').userMessage, /временно/);
-  assert.match(mapYtDlpError('HTTP Error 429: Too Many Requests').userMessage, /временно/);
-  assert.match(mapYtDlpError('Your IP address is blocked from accessing this post').userMessage, /регионе/);
 });
 
 test('ссылка ssstik достаётся из ответа', () => {
