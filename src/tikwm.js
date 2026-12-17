@@ -1,4 +1,6 @@
-import fs from 'node:fs/promises';
+import { createWriteStream } from 'node:fs';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
 // Резолвер TikTok через бесплатный API tikwm.com. Используется как основной
 // источник (даёт ВСЕ картинки слайдшоу и видео без водяного знака), а yt-dlp
@@ -8,7 +10,7 @@ const API = 'https://tikwm.com/api/';
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
 
-async function fetchWithTimeout(url, opts = {}, timeoutMs = 20_000) {
+export async function fetchWithTimeout(url, opts = {}, timeoutMs = 20_000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -20,6 +22,14 @@ async function fetchWithTimeout(url, opts = {}, timeoutMs = 20_000) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+// Обрезка по символам, а не по половинкам эмодзи: иначе Telegram отвечает
+// «strings must be encoded in UTF-8» и не принимает сообщение.
+export function cutText(text, max) {
+  const s = String(text || '').trim().toWellFormed();
+  const cut = s.length <= max ? s : s.slice(0, max).replace(/[\uD800-\uDBFF]$/, '');
+  return cut || undefined;
 }
 
 // Абсолютный URL: tikwm иногда отдаёт относительные пути.
@@ -44,7 +54,7 @@ export async function resolveTikwm(url) {
     throw new Error(`tikwm code=${json.code} msg=${json.msg || ''}`);
   }
   const d = json.data;
-  const title = (d.title || '').trim().slice(0, 200) || undefined;
+  const title = cutText(d.title, 200);
 
   if (Array.isArray(d.images) && d.images.length) {
     return {
@@ -60,23 +70,47 @@ export async function resolveTikwm(url) {
   return { type: 'video', title, videoUrl, audioUrl: abs(d.music), duration: d.duration };
 }
 
+export class FileTooLargeError extends Error {}
+
+// Обрываем, если данные не идут столько времени. Общего предела нет: большой файл
+// может качаться долго, важно лишь, что он качается.
+const STALL_MS = 45_000;
+
 /**
- * Скачивает URL в файл. Проверяет размер (по Content-Length и по факту),
- * чтобы не тянуть в память гигантские файлы. Возвращает путь.
+ * Скачивает URL в файл потоком (файл до 1,9 ГБ в память не помещается).
+ * Размер проверяется по Content-Length и по факту. Возвращает путь.
  */
 export async function downloadUrlToFile(url, dest, maxBytes) {
-  const res = await fetchWithTimeout(url, {}, 60_000);
-  if (!res.ok) throw new Error(`download HTTP ${res.status}`);
+  const ctrl = new AbortController();
+  let timer;
+  const alive = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => ctrl.abort(new Error('download stalled')), STALL_MS);
+  };
+  alive();
+  try {
+    const res = await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': UA } });
+    if (!res.ok) throw new Error(`download HTTP ${res.status}`);
 
-  const declared = Number(res.headers.get('content-length'));
-  if (maxBytes && Number.isFinite(declared) && declared > maxBytes) {
-    throw new Error(`file too large (${declared} bytes)`);
-  }
+    const declared = Number(res.headers.get('content-length'));
+    if (maxBytes && declared > maxBytes) {
+      throw new FileTooLargeError(`file too large (${declared} bytes)`);
+    }
 
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (maxBytes && buf.length > maxBytes) {
-    throw new Error(`file too large (${buf.length} bytes)`);
+    let total = 0;
+    const guard = new Transform({
+      transform(chunk, _enc, cb) {
+        alive();
+        total += chunk.length;
+        if (maxBytes && total > maxBytes) cb(new FileTooLargeError(`file too large (>${maxBytes} bytes)`));
+        else cb(null, chunk);
+      },
+    });
+    await pipeline(Readable.fromWeb(res.body), guard, createWriteStream(dest), { signal: ctrl.signal });
+    if (!total) throw new Error('download: пустой файл');
+    return dest;
+  } finally {
+    clearTimeout(timer);
+    ctrl.abort(); // закрыть соединение, если вышли раньше конца файла
   }
-  await fs.writeFile(dest, buf);
-  return dest;
 }

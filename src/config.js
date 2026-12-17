@@ -17,6 +17,8 @@ function num(name, def) {
   return Number.isFinite(n) ? n : def;
 }
 
+const telegramApiRoot = process.env.TELEGRAM_API_ROOT?.trim() || null;
+
 export const config = {
   botToken: required('BOT_TOKEN'),
   // Владелец: всегда допущен + получает карточки с запросами доступа (см. access.js).
@@ -35,9 +37,10 @@ export const config = {
   userLimitCount: num('USER_LIMIT_COUNT', 5),
   userLimitWindowMin: num('USER_LIMIT_WINDOW_MIN', 60),
 
-  maxFilesizeMb: num('MAX_FILESIZE_MB', 49),
+  // Облачный Bot API принимает до 50 МБ, свой (telegram-bot-api --local) — до 2000 МБ.
+  maxFilesizeMb: num('MAX_FILESIZE_MB', telegramApiRoot ? 1900 : 49),
   downloadTimeoutSec: num('DOWNLOAD_TIMEOUT_SEC', 300),
   minFreeDiskMb: num('MIN_FREE_DISK_MB', 2000),
 
-  telegramApiRoot: process.env.TELEGRAM_API_ROOT?.trim() || null,
+  telegramApiRoot,
 };

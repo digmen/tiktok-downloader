@@ -6,27 +6,52 @@ import { checkUserLimit, refundUserLimit } from './limits.js';
 import { enqueueDownload, queuePosition, queueStats } from './queue.js';
 import { cleanupJob, hasEnoughDisk } from './downloader.js';
 import { UserFacingError } from './errors.js';
-import { addPending, approve, deny, isAllowed, isPending, listAllowed, revoke } from './access.js';
-import { subscriptionGate } from './channel.js';
+import { addPending, approve, deny, isAllowed, isBlocked, isPending, listAllowed, revoke } from './access.js';
+import { checkSubscribed, sendSubscribePrompt, subscriptionGate } from './channel.js';
 import { logUsage, usageStats, usersByActivity } from './usage.js';
 
 export const bot = new Bot(config.botToken, {
-  client: config.telegramApiRoot ? { apiRoot: config.telegramApiRoot } : undefined,
+  // Отправка файла в 1,9 ГБ не укладывается в обычный предел grammY (500 секунд).
+  client: config.telegramApiRoot ? { apiRoot: config.telegramApiRoot, timeoutSeconds: 1800 } : undefined,
 });
 
 // Автоповтор при 429 (Too Many Requests) и временных сбоях Telegram.
 bot.api.config.use(autoRetry({ maxRetryAttempts: 3, maxDelaySeconds: 30 }));
 
 // Вход через подписку на канал — раньше доступа: неподписанному не нужна карточка владельцу.
-subscriptionGate(bot);
+// Только личка. 07.12.2026: в личных сообщениях канала боты-админы отвечали друг другу
+// «подпишись на канал» без остановки.
+bot.use((ctx, next) => (ctx.chat && ctx.chat.type !== 'private' ? undefined : next()));
+subscriptionGate(bot, {
+  onSubscribed: (id) => {
+    if (isBlocked(id)) return false;
+    approve(id);
+    return true;
+  },
+});
 
-// Доступ по запросу: чужой человек → карточка владельцу с кнопками, никто не заходит
-// без явного «да» от него (см. access.js). Не открытая регистрация.
+// Подписан на канал → доступ сразу (просьба владельца 17.12.2026). Карточка владельцу
+// остаётся на случай, когда Telegram не дал проверить подписку. Кому владелец отказал
+// или отозвал доступ, тех подписка не возвращает.
 bot.use(async (ctx, next) => {
   const from = ctx.from;
   if (!from) return;
   if (isAllowed(from.id)) return next();
   if (ctx.callbackQuery) return next();
+  if (isBlocked(from.id)) {
+    await ctx.reply('🚫 Доступ закрыт автором бота.');
+    return;
+  }
+
+  if (config.channel) {
+    const st = await checkSubscribed(ctx.api, from.id);
+    if (st === 'yes') {
+      approve(from.id);
+      await ctx.reply('✅ Вижу подписку на канал — скачивание разрешено!');
+      return next();
+    }
+    if (st === 'no') return sendSubscribePrompt(ctx);
+  }
 
   if (isPending(from.id)) {
     await ctx.reply('⏳ Запрос уже отправлен автору бота — жди подтверждения.');
@@ -158,7 +183,7 @@ bot.command('activeusers', (ctx) => {
 // Задача целиком (скачать + отправить) не дольше этого. Иначе одна повисшая
 // загрузка держит пользователя вечно (так было 08.11.2026: видео скачалось,
 // а отправка в Telegram зависла без ошибки).
-const JOB_TIMEOUT_MS = (config.downloadTimeoutSec + 600) * 1000;
+const JOB_TIMEOUT_MS = (config.downloadTimeoutSec + (config.telegramApiRoot ? 2400 : 600)) * 1000;
 
 class JobTimeoutError extends UserFacingError {
   constructor() {
@@ -224,6 +249,8 @@ async function handleLink(ctx) {
   try {
     await withTimeout((async () => {
       job = await enqueueDownload(parsed.url);
+      // Одну загрузку могут ждать двое: папку удаляет последний, кто отправил.
+      job.users = (job.users || 0) + 1;
       await editStatus(ctx, statusMsg, '📤 Загружаю в Telegram…');
       if (job.type === 'photo') await sendPhotoPost(ctx, job);
       else await sendVideoFile(ctx, job);
@@ -238,7 +265,7 @@ async function handleLink(ctx) {
     refundUserLimit(userId);
 
     if (err instanceof UserFacingError) {
-      if (err.alertAdmin) await alertAdmin(`Проблема загрузки: ${err.userMessage}`);
+      if (err.alertAdmin) await alertAdmin(`Проблема загрузки: ${err.userMessage}\n${parsed.url}`);
       await editStatus(ctx, statusMsg, err.userMessage);
     } else {
       console.error('[bot] Непредвиденная ошибка:', err);
@@ -247,7 +274,7 @@ async function handleLink(ctx) {
   } finally {
     // После таймаута повисшая загрузка может ещё держать папку — её уберёт
     // cleanupOrphans при следующем запуске.
-    if (job?.jobDir) await cleanupJob(job.jobDir);
+    if (job?.jobDir && --job.users === 0) await cleanupJob(job.jobDir);
   }
 }
 

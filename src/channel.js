@@ -61,6 +61,9 @@ export const SUBSCRIBE_TEXT = (channel) =>
   `📢 Чтобы пользоваться ботом, подпишись на канал ${channel}.\n\n` +
   'Там я пишу про свои проекты и когда что-то обновляется или ломается. Подписался — жми «Я подписался».';
 
+export const sendSubscribePrompt = (ctx) =>
+  ctx.reply(SUBSCRIBE_TEXT(config.channel), { reply_markup: subscribeKb() });
+
 const subscribeKb = () =>
   new InlineKeyboard().url('📢 Подписаться', channelUrl()).row().text('✅ Я подписался', 'subcheck');
 
@@ -68,7 +71,7 @@ const subscribeKb = () =>
  * Ставит вход через подписку на бота. Вызывать ДО проверки доступа (access.js): неподписанному
  * не нужно слать владельцу карточку «хочет пользоваться».
  */
-export function subscriptionGate(bot) {
+export function subscriptionGate(bot, { onSubscribed } = {}) {
   if (!config.channel) return; // CHANNEL пуст — вход выключен
   let alertAt = 0;
 
@@ -99,7 +102,7 @@ export function subscriptionGate(bot) {
     }
     // Не подписан.
     if (ctx.callbackQuery) await ctx.answerCallbackQuery({ text: 'Сначала подпишись на канал' }).catch(() => {});
-    await ctx.reply(SUBSCRIBE_TEXT(config.channel), { reply_markup: subscribeKb() });
+    await sendSubscribePrompt(ctx);
   });
 
   bot.callbackQuery('subcheck', async (ctx) => {
@@ -109,7 +112,13 @@ export function subscriptionGate(bot) {
       return;
     }
     await ctx.answerCallbackQuery();
+    if (st === 'unknown') {
+      // Проверить не вышло — доступ решит владелец по карточке (access.js).
+      await ctx.reply('Не получилось проверить подписку. Напиши /start — передам запрос автору.');
+      return;
+    }
     markPassed(ctx.from.id);
-    await ctx.reply('Готово ✅ Напиши /start.');
+    const open = onSubscribed ? onSubscribed(ctx.from.id) : true;
+    await ctx.reply(open ? '✅ Подписка есть — скачивание разрешено! Пришли ссылку на TikTok-видео.' : '🚫 Доступ закрыт автором бота.');
   });
 }

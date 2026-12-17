@@ -32,11 +32,22 @@ const RULES = [
   },
   {
     test: /file is larger than max-filesize|max-filesize|larger than/i,
-    message: '📦 Видео больше 50 МБ — Telegram не даёт отправить такой файл.',
+    message: '📦 Видео слишком большое — Telegram не даёт отправить такой файл.',
+  },
+  {
+    test: /IP address is blocked from accessing/i,
+    message: '🌍 TikTok не показывает это видео в регионе, где стоит сервер бота.',
+  },
+  {
+    // Ролик есть, но файла в веб-версии TikTok нет (реклама, «смотреть в приложении»).
+    // Это не ограничение частоты: ждать бесполезно, так и говорим.
+    test: /no video formats/i,
+    message: '😕 TikTok не отдаёт файл этого видео. Попробуйте другую ссылку.',
+    alertAdmin: true,
   },
   {
     // Признаки того, что TikTok ограничил загрузки с IP сервера.
-    test: /captcha|rate.?limit|too many requests|429|unable to extract|no video formats|empty|slideshow post is not/i,
+    test: /captcha|rate.?limit|too many requests|429|unable to extract|empty|slideshow post is not/i,
     message: '⏳ TikTok временно ограничил загрузки. Попробуйте через несколько минут.',
     alertAdmin: true,
   },

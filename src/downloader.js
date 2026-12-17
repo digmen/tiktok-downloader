@@ -4,7 +4,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config } from './config.js';
 import { mapYtDlpError, UserFacingError } from './errors.js';
-import { resolveTikwm, downloadUrlToFile } from './tikwm.js';
+import { cutText, downloadUrlToFile, FileTooLargeError, resolveTikwm } from './tikwm.js';
+import { downloadViaSsstik, SourceUnavailableError } from './ssstik.js';
 
 // Промис-обёртка над execFile. Никогда не используем shell — только массив
 // аргументов, что исключает инъекцию команд через содержимое URL.
@@ -68,8 +69,8 @@ function isPhotoPost(url) {
 
 /**
  * Скачивает один TikTok-пост (видео или фото-слайдшоу).
- * Стратегия «двойное дно»: сначала tikwm (все картинки слайдшоу, видео без
- * водяного знака), при любой его осечке — откат на yt-dlp.
+ * Источники по очереди: tikwm (все картинки слайдшоу, видео без водяного знака),
+ * при осечке — yt-dlp, а для видео, которое не отдал и он, — ssstik.
  * @param {string} url  уже провалидированная ссылка
  * @returns {Promise<
  *   | { type: 'video', filePath: string, audioPath: string|null, jobDir: string, meta: object, title?: string, source: string }
@@ -89,6 +90,23 @@ export async function downloadTikTok(url) {
     try {
       return await downloadViaYtDlp(url, jobDir);
     } catch (ytErr) {
+      // Размер от смены источника не изменится, а слайдшоу ssstik-путь не умеет.
+      if (!ytErr.tooLarge && !isPhotoPost(url)) {
+        console.warn('[downloader] yt-dlp не сработал, пробую ssstik:', url);
+        await clearDir(jobDir);
+        try {
+          const filePath = await downloadViaSsstik(url, path.join(jobDir, 'media.mp4'), maxBytes());
+          return await describeVideo(filePath, jobDir, undefined, 'ssstik');
+        } catch (ssErr) {
+          console.error('[downloader] ssstik не сработал:', ssErr.message);
+          await cleanupJob(jobDir);
+          if (ssErr instanceof FileTooLargeError) throw tooLargeError();
+          if (ssErr instanceof SourceUnavailableError) {
+            throw new UserFacingError('❌ Видео недоступно: удалено, приватное или закрыто для региона сервера.');
+          }
+          throw ytErr;
+        }
+      }
       await cleanupJob(jobDir);
       throw ytErr; // уже UserFacingError из yt-dlp-пути
     }
@@ -97,9 +115,35 @@ export async function downloadTikTok(url) {
 
 const maxBytes = () => config.maxFilesizeMb * 1024 * 1024;
 
+function tooLargeError() {
+  const err = new UserFacingError(`📦 Видео больше ${config.maxFilesizeMb} МБ — такое бот не может отправить в Telegram.`);
+  err.tooLarge = true;
+  return err;
+}
+
+// Готовый результат для скачанного видео. Не видео (например, страница с ошибкой
+// вместо файла) — ошибка, чтобы сработал следующий источник.
+async function describeVideo(filePath, jobDir, title, source) {
+  const meta = await probeVideo(filePath);
+  if (!meta.width) throw new Error(`${source}: скачанный файл не похож на видео`);
+  const audioPath = meta.hasAudio ? await extractAudioMp3(filePath, jobDir) : null;
+  return { type: 'video', filePath, audioPath, jobDir, meta, title, source };
+}
+
+// tikwm регулярно отвечает 502 или молчит — одна повторная попытка спасает загрузку.
+async function resolveTikwmWithRetry(url) {
+  try {
+    return await resolveTikwm(url);
+  } catch (e) {
+    if (/code=/.test(e.message)) throw e; // ответил по существу, повтор не поможет
+    await new Promise((r) => setTimeout(r, 2000));
+    return resolveTikwm(url);
+  }
+}
+
 // --- Основной путь: tikwm ---
 async function downloadViaTikwm(url, jobDir) {
-  const info = await resolveTikwm(url); // бросит → откат на yt-dlp
+  const info = await resolveTikwmWithRetry(url); // бросит → откат на yt-dlp
 
   if (info.type === 'photo') {
     const images = [];
@@ -130,9 +174,7 @@ async function downloadViaTikwm(url, jobDir) {
   // Видео
   const filePath = path.join(jobDir, 'media.mp4');
   await downloadUrlToFile(info.videoUrl, filePath, maxBytes()); // слишком большое → откат
-  const meta = await probeVideo(filePath);
-  const audioPath = meta.hasAudio ? await extractAudioMp3(filePath, jobDir) : null;
-  return { type: 'video', filePath, audioPath, jobDir, meta, title: info.title, source: 'tikwm' };
+  return describeVideo(filePath, jobDir, info.title, 'tikwm');
 }
 
 // --- Запасной путь: yt-dlp ---
@@ -206,7 +248,7 @@ async function downloadViaYtDlp(url, jobDir) {
   const filePath = await findFile(jobDir, /\.(mp4|mov|webm|mkv)$/i);
   // --max-filesize: yt-dlp молча пропускает слишком большой файл (код 0, без ошибки).
   if (!filePath && /max-filesize/i.test(stdout + stderr)) {
-    throw new UserFacingError(`📦 Видео больше ${config.maxFilesizeMb} МБ — такое бот не может отправить в Telegram.`);
+    throw tooLargeError();
   }
   if (!filePath) {
     console.error('[downloader] Файл не найден после загрузки. stderr:', stderr.slice(0, 1000));
@@ -233,7 +275,7 @@ async function clearDir(dir) {
 async function extractAudioMp3(videoPath, jobDir) {
   const audioPath = path.join(jobDir, 'audio.mp3');
   const args = ['-y', '-i', videoPath, '-vn', '-c:a', 'libmp3lame', '-q:a', '2', audioPath];
-  const { error } = await run(config.ffmpegPath, args, { timeoutMs: 120_000 });
+  const { error } = await run(config.ffmpegPath, args, { timeoutMs: 300_000 });
   if (error) {
     console.error('[downloader] Не удалось извлечь звук:', error.message);
     return null;
@@ -248,8 +290,7 @@ async function readTitleFromInfoJson(jobDir) {
     const infoPath = path.join(jobDir, 'media.info.json');
     const raw = await fs.readFile(infoPath, 'utf8');
     const info = JSON.parse(raw);
-    const title = (info.title || info.fulltitle || info.description || '').trim();
-    return title ? title.slice(0, 200) : undefined;
+    return cutText(info.title || info.fulltitle || info.description, 200);
   } catch {
     return undefined;
   }
