@@ -118,3 +118,14 @@ test('загрузка потоком: целый файл и отказ по р
   await assert.rejects(downloadUrlToFile(base + '/x', dest, 4999), FileTooLargeError);
   await assert.rejects(downloadUrlToFile(base + '/declared', dest, 100), FileTooLargeError);
 });
+
+test('новый пользователь видит второго бота ровно один раз', async () => {
+  status = 'member';
+  const count = (id) => texts(id).split('мой второй бот').length - 1;
+  await say(11, '/start');
+  assert.equal(count(11), 1);
+  await say(12, 'привет');
+  assert.equal(count(12), 1);
+  await press(13, 'subcheck');
+  assert.equal(count(13), 1);
+});

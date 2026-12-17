@@ -7,7 +7,7 @@ import { enqueueDownload, queuePosition, queueStats } from './queue.js';
 import { cleanupJob, hasEnoughDisk } from './downloader.js';
 import { UserFacingError } from './errors.js';
 import { addPending, approve, deny, isAllowed, isBlocked, isPending, listAllowed, revoke } from './access.js';
-import { checkSubscribed, sendSubscribePrompt, subscriptionGate } from './channel.js';
+import { PROMO, checkSubscribed, sendSubscribePrompt, subscriptionGate } from './channel.js';
 import { logUsage, usageStats, usersByActivity } from './usage.js';
 
 export const bot = new Bot(config.botToken, {
@@ -47,7 +47,9 @@ bot.use(async (ctx, next) => {
     const st = await checkSubscribed(ctx.api, from.id);
     if (st === 'yes') {
       approve(from.id);
-      await ctx.reply('✅ Вижу подписку на канал — скачивание разрешено!');
+      // На /start следом придёт приветствие, реклама уже в нём.
+      const start = ctx.message?.text?.startsWith('/start');
+      await ctx.reply('✅ Вижу подписку на канал — скачивание разрешено!' + (start ? '' : `\n\n${PROMO}`));
       return next();
     }
     if (st === 'no') return sendSubscribePrompt(ctx);
@@ -74,7 +76,7 @@ bot.callbackQuery(/^allow:(\d+)$/, async (ctx) => {
   await ctx.answerCallbackQuery({ text: 'Разрешено' });
   await ctx.editMessageReplyMarkup(undefined).catch(() => {});
   await ctx.editMessageText(`${ctx.callbackQuery.message.text}\n\n✅ Разрешено`).catch(() => {});
-  await bot.api.sendMessage(id, '✅ Доступ открыт! Пришли ссылку на TikTok-видео.').catch(() => {});
+  await bot.api.sendMessage(id, `✅ Доступ открыт! Пришли ссылку на TikTok-видео.\n\n${PROMO}`).catch(() => {});
 });
 
 bot.callbackQuery(/^deny:(\d+)$/, async (ctx) => {
@@ -107,6 +109,8 @@ const WELCOME = [
   'Просто пришли мне ссылку на видео — и я верну его файлом.',
   '',
   'Поддерживаются ссылки вида tiktok.com/... и короткие vm.tiktok.com / vt.tiktok.com',
+  '',
+  PROMO,
 ].join('\n');
 
 // Уведомление админа (например, о признаках блокировки по IP).
